@@ -1,664 +1,275 @@
-# -*- coding: utf-8 -*-
-"""Workers for recording and replaying automation scripts."""
+"""只在用户启动任务后监听输入。回放中断时释放本任务按住的按键。"""
 
-from .dependencies import *
-from .audio import play_prompt_sound
+import threading
+import time
+from contextlib import ExitStack
 
-def get_mouse_screen_bounds():
+import win32api
+from pynput import keyboard, mouse
+from PyQt5.QtCore import QThread, pyqtSignal
+
+from .config_store import Playback
+from .device import POINTER, compile_events
+from .scripts import BUTTONS, position
+
+
+def virtual_screen():
+    left, top, width, height = (win32api.GetSystemMetrics(n) for n in (76, 77, 78, 79))
+    return dict(
+        left=left,
+        top=top,
+        width=max(1, width),
+        height=max(1, height),
+        coordinate_system="virtual_screen",
+    )
+
+
+def primary_screen():
+    return dict(
+        left=0,
+        top=0,
+        width=win32api.GetSystemMetrics(0),
+        height=win32api.GetSystemMetrics(1),
+        coordinate_system="virtual_screen",
+    )
+
+
+def test_mapping(board):
+    """只移动光标。用两个内部点识别 Windows 为此 HID 分配的区域。"""
+    screen, primary = virtual_screen(), primary_screen()
+    board.mapping = None
+    choices = [screen, primary]
     try:
-        left = int(win32api.GetSystemMetrics(getattr(win32con, "SM_XVIRTUALSCREEN", 76)))
-        top = int(win32api.GetSystemMetrics(getattr(win32con, "SM_YVIRTUALSCREEN", 77)))
-        width = int(win32api.GetSystemMetrics(getattr(win32con, "SM_CXVIRTUALSCREEN", 78)))
-        height = int(win32api.GetSystemMetrics(getattr(win32con, "SM_CYVIRTUALSCREEN", 79)))
-        if width > 0 and height > 0:
-            return left, top, width, height
-    except Exception:
-        pass
+        for x, y in ((8192, 20480), (24576, 12288)):
+            board.immediate(POINTER, 0, x, y)
+            time.sleep(0.12)
+            cx, cy = win32api.GetCursorPos()
+            choices = [
+                area
+                for area in choices
+                if abs(area["left"] + x * area["width"] / 32768 - cx) <= 3
+                and abs(area["top"] + y * area["height"] / 32768 - cy) <= 3
+            ]
+    finally:
+        if board.name:
+            board.release()
+    if not choices:
+        raise ValueError("未能确认落点，请勿移动鼠标，重新测试。")
+    board.mapping = (screen, primary, choices[0])
+    return "定位通过，覆盖" + ("整个桌面。" if choices[0] == screen else "主屏幕。")
 
-    size = pyautogui.size()
-    return 0, 0, max(1, int(size[0])), max(1, int(size[1]))
 
-class ScriptRecordWorker(QObject):
-    finished = pyqtSignal(bool, str, object)
-
-    def __init__(
-        self,
-        file_path,
-        wait_time,
-        end_key_text,
-        screen_left,
-        screen_top,
-        screen_width,
-        screen_height,
+def output_area(board, script, screen):
+    primary = primary_screen()
+    if screen == primary or not any(
+        e["type"] == "mouse" and e["action"] != "scroll" for e in script.records
     ):
-        super().__init__()
-        self.file_path = file_path
-        self.wait_time = wait_time
-        self.end_key_text = end_key_text
-        self.screen_left = int(screen_left)
-        self.screen_top = int(screen_top)
-        self.screen_width = max(1, int(screen_width))
-        self.screen_height = max(1, int(screen_height))
+        return screen
+    if not board.mapping or board.mapping[:2] != (screen, primary):
+        raise ValueError("检测到多屏布局，请先在设备管理中测试定位。")
+    return board.mapping[2]
 
-    @staticmethod
-    def _resolve_end_key(end_key_text):
-        end_key_map = {
-            "ESC": Key.esc,
-            "F8": Key.f8,
-            "F9": Key.f9,
-            "F10": Key.f10,
-            "END": Key.end,
-        }
-        return end_key_map.get(end_key_text, Key.esc)
 
-    def run(self):
-        mouse_listener = None
-        keyboard_listener = None
-        cursor_position = None
-        success = True
-        error_text = ""
+def event_key(info):
+    name, code = info["name"].lower(), info["code"]
+    special = keyboard.Key.__members__.get(name)
+    if special is not None and (not code or special.value.vk == code):
+        return special
+    if code:
+        return keyboard.KeyCode.from_vk(code)
+    if len(name) == 1:
+        return keyboard.KeyCode.from_char(name)
+    raise ValueError(f"无法识别按键「{name}」。")
 
-        try:
-            time.sleep(self.wait_time)
-            play_prompt_sound("C:\\Windows\\Media\\Windows Notify Messaging.wav")
 
-            current_position = pyautogui.position()
-            cursor_position = (current_position.x, current_position.y)
-            print("开始记录自动脚本")
+class Recorder:
+    def __init__(self, screen):
+        self.screen = screen
+        self.records = []
+        self.lock = threading.Lock()
+        self.last = self.last_move = time.perf_counter()
+        self.last_xy = None
 
-            records = []
-            end_key = self._resolve_end_key(self.end_key_text)
+    @property
+    def payload(self):
+        return {"meta": {"version": 2, "screen": self.screen}, "records": self.records}
 
-            last_time = time.perf_counter()
-            last_move_time = last_time
-            last_move_position = None
-
-            move_sample_ms = 12
-            move_min_delta = 3
-
-            def append_record(event_type, action, data):
-                nonlocal last_time
-                current_time = time.perf_counter()
-                interval = max(0, int((current_time - last_time) * 1000))
-                records.append([interval, event_type, action, data])
-                last_time = current_time
-
-            def normalize_position(x, y):
-                return [
-                    round((x - self.screen_left) / self.screen_width, 6),
-                    round((y - self.screen_top) / self.screen_height, 6),
-                ]
-
-            def build_key_desc(key):
-                if isinstance(key, Key):
-                    vk = getattr(getattr(key, "value", None), "vk", 0)
-                    return [vk if vk is not None else 0, key.name.upper()]
-                if isinstance(key, KeyCode):
-                    vk = key.vk if key.vk is not None else 0
-                    if key.char:
-                        return [vk, key.char.lower()]
-                    return [vk, "NUMPAD"]
-                key_char = getattr(key, "char", None)
-                key_vk = getattr(key, "vk", 0)
-                if key_char:
-                    return [key_vk if key_vk is not None else 0, key_char.lower()]
-                return [
-                    key_vk if key_vk is not None else 0,
-                    str(key).replace("Key.", "").upper(),
-                ]
-
-            def on_move(x, y):
-                nonlocal last_move_time, last_move_position
-                now = time.perf_counter()
-                if (now - last_move_time) * 1000 < move_sample_ms:
-                    return
-                if last_move_position is not None:
-                    if (
-                        abs(x - last_move_position[0]) < move_min_delta
-                        and abs(y - last_move_position[1]) < move_min_delta
-                    ):
-                        return
-                rx, ry = normalize_position(x, y)
-                append_record("M", "mouse move", [x, y, rx, ry])
-                last_move_position = (x, y)
-                last_move_time = now
-
-            def on_click(x, y, button, pressed):
-                action = ""
-                if button == mouse.Button.left:
-                    action = "mouse left down" if pressed else "mouse left up"
-                elif button == mouse.Button.right:
-                    action = "mouse right down" if pressed else "mouse right up"
-                elif button == mouse.Button.middle:
-                    action = "mouse middle down" if pressed else "mouse middle up"
-                if action:
-                    rx, ry = normalize_position(x, y)
-                    append_record("M", action, [x, y, rx, ry])
-
-            def on_scroll(x, y, dx, dy):
-                append_record("M", "mouse scroll", [dx, dy])
-
-            debounce_interval = 25
-            last_key_down = {"key": None, "time": 0.0}
-
-            def on_press(key):
-                now = time.perf_counter()
-                if key == end_key:
-                    return False
-
-                if (
-                    key == last_key_down["key"]
-                    and (now - last_key_down["time"]) * 1000 < debounce_interval
-                ):
-                    return
-
-                key_desc = build_key_desc(key)
-                append_record("K", "key down", key_desc)
-                last_key_down["key"] = key
-                last_key_down["time"] = now
-
-            def on_release(key):
-                if key == end_key:
-                    return
-
-                key_desc = build_key_desc(key)
-                append_record("K", "key up", key_desc)
-
-            mouse_listener = mouse.Listener(
-                on_click=on_click, on_move=on_move, on_scroll=on_scroll
+    def append(self, kind, action, details):
+        with self.lock:
+            now = time.perf_counter()
+            self.records.append(
+                dict(
+                    interval=max(0, round((now - self.last) * 1000)),
+                    type=kind,
+                    action=action,
+                    details=details,
+                )
             )
-            keyboard_listener = keyboard.Listener(
-                on_press=on_press, on_release=on_release
-            )
+            self.last = now
 
-            mouse_listener.start()
-            keyboard_listener.start()
-            keyboard_listener.join()
-
-            json_records = []
-            for interval, event_type, action, data in records:
-                json_record = {
-                    "interval": interval,
-                    "type": "keyboard" if event_type == "K" else "mouse",
-                    "action": None,
-                    "details": {},
-                }
-
-                if event_type == "K":
-                    json_record["action"] = action.split()[-1]
-                    json_record["details"] = {
-                        "code": int(data[0]) if data[0] is not None else 0,
-                        "name": data[1].upper()
-                        if isinstance(data[1], str)
-                        else str(data[1]),
-                    }
-                else:
-                    if "move" in action:
-                        json_record["action"] = "move"
-                        json_record["details"] = {
-                            "x": data[0],
-                            "y": data[1],
-                            "rx": data[2],
-                            "ry": data[3],
-                        }
-                    elif "scroll" in action:
-                        json_record["action"] = "scroll"
-                        json_record["details"] = {"dx": data[0], "dy": data[1]}
-                    else:
-                        button = action.split()[1]
-                        json_record["action"] = action.split()[-1]
-                        json_record["details"] = {
-                            "button": button,
-                            "x": data[0],
-                            "y": data[1],
-                            "rx": data[2],
-                            "ry": data[3],
-                        }
-                json_records.append(json_record)
-
-            payload = {
-                "meta": {
-                    "version": 2,
-                    "screen": {
-                        "left": self.screen_left,
-                        "top": self.screen_top,
-                        "width": self.screen_width,
-                        "height": self.screen_height,
-                        "coordinate_system": "virtual_screen",
-                    },
-                },
-                "records": json_records,
-            }
-
-            with open(self.file_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, ensure_ascii=False)
-
-            print("记录完毕")
-        except Exception:
-            success = False
-            error_text = traceback.format_exc()
-            print(error_text)
-        finally:
-            if keyboard_listener is not None:
-                keyboard_listener.stop()
-            if mouse_listener is not None:
-                mouse_listener.stop()
-            play_prompt_sound("C:\\Windows\\Media\\Windows Notify Messaging.wav")
-            self.finished.emit(success, error_text, cursor_position)
-
-class ScriptExecuteWorker(QObject):
-    progress = pyqtSignal(int)
-    finished = pyqtSignal(bool, str, object)
-
-    def __init__(
-        self,
-        file_path,
-        wait_time,
-        count,
-        speed,
-        end_key_text,
-        screen_left,
-        screen_top,
-        screen_width,
-        screen_height,
-    ):
-        super().__init__()
-        self.file_path = file_path
-        self.wait_time = wait_time
-        self.count = count
-        self.speed = max(0.01, speed)
-        self.end_key_text = end_key_text
-        self.screen_left = int(screen_left)
-        self.screen_top = int(screen_top)
-        self.screen_width = max(1, int(screen_width))
-        self.screen_height = max(1, int(screen_height))
-
-    @staticmethod
-    def _resolve_end_key(end_key_text):
-        end_key_map = {
-            "ESC": Key.esc,
-            "F8": Key.f8,
-            "F9": Key.f9,
-            "F10": Key.f10,
-            "END": Key.end,
-        }
-        return end_key_map.get(end_key_text, Key.esc)
-
-    @staticmethod
-    def _get_key(key_code, key_char):
-        special_keys = {
-            "ALT": Key.alt,
-            "ALT_GR": Key.alt_gr,
-            "ALT_L": Key.alt_l,
-            "ALT_R": Key.alt_r,
-            "BACKSPACE": Key.backspace,
-            "CAPS_LOCK": Key.caps_lock,
-            "CMD": Key.cmd,
-            "CTRL_L": Key.ctrl_l,
-            "CTRL_R": Key.ctrl_r,
-            "DELETE": Key.delete,
-            "DOWN": Key.down,
-            "END": Key.end,
-            "ENTER": Key.enter,
-            "ESC": Key.esc,
-            "F1": Key.f1,
-            "F2": Key.f2,
-            "F3": Key.f3,
-            "F4": Key.f4,
-            "F5": Key.f5,
-            "F6": Key.f6,
-            "F7": Key.f7,
-            "F8": Key.f8,
-            "F9": Key.f9,
-            "F10": Key.f10,
-            "F11": Key.f11,
-            "F12": Key.f12,
-            "F13": Key.f13,
-            "F14": Key.f14,
-            "F15": Key.f15,
-            "F16": Key.f16,
-            "F17": Key.f17,
-            "F18": Key.f18,
-            "F19": Key.f19,
-            "F20": Key.f20,
-            "F21": Key.f21,
-            "F22": Key.f22,
-            "HOME": Key.home,
-            "INSERT": Key.insert,
-            "LEFT": Key.left,
-            "NUM_LOCK": Key.num_lock,
-            "PAGE_DOWN": Key.page_down,
-            "PAGE_UP": Key.page_up,
-            "RIGHT": Key.right,
-            "SCROLL_LOCK": Key.scroll_lock,
-            "SHIFT": Key.shift,
-            "SHIFT_R": Key.shift_r,
-            "SPACE": Key.space,
-            "TAB": Key.tab,
-            "UP": Key.up,
-            "PRINT_SCREEN": Key.print_screen,
-            "MENU": Key.menu,
-        }
-        key_char = key_char or ""
-        key_upper = key_char.upper()
-        if key_upper in special_keys:
-            return special_keys[key_upper]
-        if "NUMPAD" in key_upper or key_code in range(96, 106) or key_code == 110:
-            numpad_keys = {
-                96: KeyCode(vk=96),
-                97: KeyCode(vk=97),
-                98: KeyCode(vk=98),
-                99: KeyCode(vk=99),
-                100: KeyCode(vk=100),
-                101: KeyCode(vk=101),
-                102: KeyCode(vk=102),
-                103: KeyCode(vk=103),
-                104: KeyCode(vk=104),
-                105: KeyCode(vk=105),
-                110: KeyCode(vk=110),
-            }
-            if key_code in numpad_keys:
-                return numpad_keys[key_code]
-        if len(key_char) == 1:
-            return KeyCode(char=key_char)
-        if key_code is not None:
-            return KeyCode(vk=key_code)
-        raise ValueError(f"无法识别的按键: code={key_code}, char={key_char}")
-
-    @staticmethod
-    def _screen_value(record_screen, key, default=0):
-        if not isinstance(record_screen, dict):
-            return default
-        try:
-            return int(record_screen.get(key, default))
-        except (TypeError, ValueError):
-            return default
-
-    @staticmethod
-    def _to_int_position(x, y):
-        if x is None or y is None:
-            return None, None
-        try:
-            return int(round(float(x))), int(round(float(y)))
-        except (TypeError, ValueError):
-            return None, None
-
-    def _clamp_position(self, x, y):
-        x, y = self._to_int_position(x, y)
-        if x is None or y is None:
-            return None, None
-        right = self.screen_left + self.screen_width - 1
-        bottom = self.screen_top + self.screen_height - 1
-        x = max(self.screen_left, min(right, x))
-        y = max(self.screen_top, min(bottom, y))
-        return x, y
-
-    def _position_in_current_bounds(self, x, y):
-        x, y = self._to_int_position(x, y)
-        if x is None or y is None:
-            return False
-        return (
-            self.screen_left <= x < self.screen_left + self.screen_width
-            and self.screen_top <= y < self.screen_top + self.screen_height
+    def coords(self, x, y):
+        s = self.screen
+        return dict(
+            x=x,
+            y=y,
+            rx=round((x - s["left"]) / s["width"], 6),
+            ry=round((y - s["top"]) / s["height"], 6),
         )
 
-    def _scale_position(self, x, y, record_screen):
-        x, y = self._to_int_position(x, y)
-        if x is None or y is None:
-            return None, None
-        record_left = self._screen_value(record_screen, "left", 0)
-        record_top = self._screen_value(record_screen, "top", 0)
-        record_width = self._screen_value(record_screen, "width", 0)
-        record_height = self._screen_value(record_screen, "height", 0)
-        if record_width > 0 and record_height > 0:
-            x = self.screen_left + round(
-                (x - record_left) * self.screen_width / record_width
-            )
-            y = self.screen_top + round(
-                (y - record_top) * self.screen_height / record_height
-            )
-        return self._clamp_position(x, y)
+    def move(self, x, y):
+        now = time.perf_counter()
+        if now - self.last_move < 0.012:
+            return
+        if self.last_xy and max(abs(x - self.last_xy[0]), abs(y - self.last_xy[1])) < 3:
+            return
+        self.last_xy, self.last_move = (x, y), now
+        self.append("mouse", "move", self.coords(x, y))
 
-    def _resolve_position(self, data, record_screen):
-        x, y, rx, ry = data
-        raw_x, raw_y = self._to_int_position(x, y)
-        record_left = self._screen_value(record_screen, "left", 0)
-        record_top = self._screen_value(record_screen, "top", 0)
-        record_width = self._screen_value(record_screen, "width", 0)
-        record_height = self._screen_value(record_screen, "height", 0)
-        same_screen = (
-            record_left == self.screen_left
-            and record_top == self.screen_top
-            and record_width == self.screen_width
-            and record_height == self.screen_height
-        )
-        outside_record_screen = False
-        if raw_x is not None and raw_y is not None and record_width > 0 and record_height > 0:
-            outside_record_screen = not (
-                record_left <= raw_x < record_left + record_width
-                and record_top <= raw_y < record_top + record_height
+    def click(self, x, y, button, pressed):
+        if button.name in BUTTONS:
+            self.last_xy = (x, y)
+            self.append(
+                "mouse", "down" if pressed else "up", dict(self.coords(x, y), button=button.name)
             )
 
-        if self._position_in_current_bounds(raw_x, raw_y) and (
-            same_screen or outside_record_screen or rx is None or ry is None
-        ):
-            return raw_x, raw_y
+    def scroll(self, x, y, dx, dy):
+        # v2 的滚轮记录没有坐标。首个事件为滚动或移动被采样过滤时补上落点。
+        if self.last_xy != (x, y):
+            self.last_xy = (x, y)
+            self.append("mouse", "move", self.coords(x, y))
+        self.append("mouse", "scroll", dict(dx=dx, dy=dy))
 
-        if rx is not None and ry is not None:
-            try:
-                x = self.screen_left + float(rx) * self.screen_width
-                y = self.screen_top + float(ry) * self.screen_height
-            except (TypeError, ValueError):
-                pass
+    def key(self, key, pressed):
+        if key is None:
+            return
+        if isinstance(key, keyboard.Key):
+            name, code = key.name.upper(), key.value.vk
+        else:
+            name, code = (key.char or "NUMPAD"), key.vk
+            if code and 65 <= code <= 90:
+                name = chr(code)
+        if code or len(name) == 1:
+            self.append("keyboard", "down" if pressed else "up", dict(code=code or 0, name=name))
+
+
+def replay(script, speed, stop, screen, keys, pointer):
+    held = []
+    try:
+        for event in script.records:
+            if stop.wait(event["interval"] / (1000 * speed)):
+                break
+            action, info = event["action"], event["details"]
+            if event["type"] == "keyboard":
+                device, key = keys, event_key(info)
             else:
-                return self._clamp_position(x, y)
-
-        if self._position_in_current_bounds(raw_x, raw_y):
-            return raw_x, raw_y
-        return self._scale_position(x, y, record_screen)
-
-    def run(self):
-        listener = None
-        original_pause = pyautogui.PAUSE
-        stop_event = threading.Event()
-        cursor_position = None
-        success = True
-        error_text = ""
-        start_time = time.time()
-
-        try:
-            end_key = self._resolve_end_key(self.end_key_text)
-
-            def key_listener():
-                nonlocal listener
-
-                def on_press(key):
-                    try:
-                        if key == end_key:
-                            stop_event.set()
-                            print(f"检测到 {self.end_key_text}，脚本终止中...")
-                            return False
-                    except Exception as e:
-                        print(f"按键监听异常: {e}")
-
-                listener = keyboard.Listener(on_press=on_press)
-                listener.start()
-                listener.join()
-
-            listener_thread = threading.Thread(target=key_listener, daemon=True)
-            listener_thread.start()
-
-            play_prompt_sound("C:\\Windows\\Media\\Windows Notify Messaging.wav")
-            current_position = pyautogui.position()
-            cursor_position = (current_position.x, current_position.y)
-            time.sleep(self.wait_time)
-
-            mouse_controller = MouseController()
-            keyboard_controller = KeyboardController()
-
-            def wait_with_stop(milliseconds):
-                delay = max(0, milliseconds) / 1000.0
-                return stop_event.wait(delay)
-
-            pyautogui.PAUSE = 0
-
-            with open(self.file_path, "r", encoding="utf-8") as f:
-                raw_data = json.load(f)
-
-            if isinstance(raw_data, dict):
-                json_records = raw_data.get("records", [])
-                record_screen = raw_data.get("meta", {}).get("screen", {})
-            elif isinstance(raw_data, list):
-                json_records = raw_data
-                record_screen = {}
-            else:
-                raise ValueError("脚本文件格式错误")
-
-            records = []
-            for json_record in json_records:
-                event_type = json_record.get("type")
-                action = json_record.get("action")
-                interval = int(json_record.get("interval", 0))
-                details = json_record.get("details", {})
-
-                if event_type == "keyboard":
-                    key_name = details.get("name", "")
-                    key_code = details.get("code", 0)
-                    try:
-                        key_code = int(key_code)
-                    except (TypeError, ValueError):
-                        key_code = 0
-                    record = [
-                        interval,
-                        "K",
-                        f"key {action}",
-                        [
-                            key_code,
-                            key_name.lower()
-                            if isinstance(key_name, str)
-                            else str(key_name),
-                        ],
-                    ]
-                    records.append(record)
+                if action == "scroll":
+                    pointer.scroll(info["dx"], info["dy"])
                     continue
-
-                if event_type != "mouse":
-                    continue
-
+                pointer.position = position(info, script.screen, screen)
                 if action == "move":
-                    record = [
-                        interval,
-                        "M",
-                        "mouse move",
-                        [
-                            details.get("x"),
-                            details.get("y"),
-                            details.get("rx"),
-                            details.get("ry"),
-                        ],
-                    ]
-                elif action == "scroll":
-                    record = [
-                        interval,
-                        "M",
-                        "mouse scroll",
-                        [details.get("dx", 0), details.get("dy", 0)],
-                    ]
+                    continue
+                device, key = pointer, mouse.Button[info["button"]]
+            if action == "down":
+                device.press(key)
+                if (device, key) not in held:
+                    held.append((device, key))
+            elif (device, key) in held:
+                device.release(key)
+                held.remove((device, key))
+    finally:
+        for device, key in reversed(held):
+            device.release(key)
+
+
+class Task(QThread):
+    """倒计时和运行阶段共用一个可取消事件，UI 只在 finished 后读取结果。"""
+
+    phase = pyqtSignal(str, int)
+
+    def __init__(self, mode, *, options=None, script=None, board=None):
+        super().__init__()
+        if mode not in ("录制", "回放"):
+            raise ValueError("未知任务。")
+        self.mode = mode
+        self.options = options or Playback()
+        self.script = script
+        self.board = board
+        self.stop = threading.Event()
+        self.error = ""
+        self.started_work = False
+        self.result = None
+        self.recorder = None
+
+    def _pressed(self, key, injected=False):
+        if injected:
+            return
+        if key == keyboard.Key[self.options.stop.lower()] or (
+            not self.started_work and key == keyboard.Key.esc
+        ):
+            self.stop.set()
+        elif self.recorder is not None and not self.stop.is_set():
+            self.recorder.key(key, True)
+
+    def _released(self, key, injected=False):
+        if not injected and self.recorder is not None and not self.stop.is_set():
+            self.recorder.key(key, False)
+
+    def run(self):
+        try:
+            with ExitStack() as resources:
+                listener = resources.enter_context(
+                    keyboard.Listener(on_press=self._pressed, on_release=self._released)
+                )
+                if self.mode == "回放" and self.options.hardware:
+                    if not self.board or not self.board.modern:
+                        raise ValueError("硬件回放需要连接 Fuchen HID 3。")
+                    self.board.ping()
+                    screen = virtual_screen()
+                    area = output_area(self.board, self.script, screen)
+                    self._events = compile_events(
+                        self.script, self.options, screen, area, self.stop
+                    )
+                    self._layout = screen, primary_screen()
+                for remain in range(self.options.delay, 0, -1):
+                    self.phase.emit("倒计时", remain)
+                    if self.stop.wait(1):
+                        return
+                if self.stop.is_set():
+                    return
+                if not listener.is_alive():
+                    raise RuntimeError("停止键不可用，已取消任务。")
+                self.started_work = True
+                self.phase.emit(self.mode, 1)
+                if self.mode == "录制":
+                    rec = self.recorder = Recorder(virtual_screen())
+                    m = resources.enter_context(
+                        mouse.Listener(on_move=rec.move, on_click=rec.click, on_scroll=rec.scroll)
+                    )
+                    while not self.stop.wait(0.1):
+                        if not listener.is_alive() or not m.is_alive():
+                            raise RuntimeError("输入监听已中断。")
                 else:
-                    button = details.get("button", "left")
-                    record = [
-                        interval,
-                        "M",
-                        f"mouse {button} {action}",
-                        [
-                            details.get("x"),
-                            details.get("y"),
-                            details.get("rx"),
-                            details.get("ry"),
-                        ],
-                    ]
-                records.append(record)
-
-            for record in records:
-                record[0] = int(record[0] / self.speed)
-
-            for i in range(self.count):
-                if stop_event.is_set():
-                    break
-
-                for record in records:
-                    if stop_event.is_set():
-                        print("脚本执行已终止。")
-                        break
-
-                    if wait_with_stop(record[0]):
-                        print("脚本执行已终止。")
-                        break
-
-                    if record[1] == "M":
-                        if "mouse move" in record[2]:
-                            x, y = self._resolve_position(record[3], record_screen)
-                            if x is None or y is None:
-                                continue
-                            mouse_controller.position = (x, y)
-                        elif "mouse left down" in record[2]:
-                            x, y = self._resolve_position(record[3], record_screen)
-                            if x is None or y is None:
-                                continue
-                            mouse_controller.position = (x, y)
-                            mouse_controller.press(Button.left)
-                        elif "mouse left up" in record[2]:
-                            x, y = self._resolve_position(record[3], record_screen)
-                            if x is None or y is None:
-                                continue
-                            mouse_controller.position = (x, y)
-                            mouse_controller.release(Button.left)
-                        elif "mouse right down" in record[2]:
-                            x, y = self._resolve_position(record[3], record_screen)
-                            if x is None or y is None:
-                                continue
-                            mouse_controller.position = (x, y)
-                            mouse_controller.press(Button.right)
-                        elif "mouse right up" in record[2]:
-                            x, y = self._resolve_position(record[3], record_screen)
-                            if x is None or y is None:
-                                continue
-                            mouse_controller.position = (x, y)
-                            mouse_controller.release(Button.right)
-                        elif "mouse middle down" in record[2]:
-                            x, y = self._resolve_position(record[3], record_screen)
-                            if x is None or y is None:
-                                continue
-                            mouse_controller.position = (x, y)
-                            mouse_controller.press(Button.middle)
-                        elif "mouse middle up" in record[2]:
-                            x, y = self._resolve_position(record[3], record_screen)
-                            if x is None or y is None:
-                                continue
-                            mouse_controller.position = (x, y)
-                            mouse_controller.release(Button.middle)
-                        elif "mouse scroll" in record[2]:
-                            dx, dy = record[3]
-                            mouse_controller.scroll(dx, dy)
-                    elif record[1] == "K":
-                        key_code, key_char = record[3]
-                        key = self._get_key(key_code, key_char)
-                        if "down" in record[2]:
-                            keyboard_controller.press(key)
-                        elif "up" in record[2]:
-                            keyboard_controller.release(key)
-
-                self.progress.emit(i + 1)
-
-            end_time = time.time()
-            print(f"实际执行时间:{(end_time - start_time):.2f}秒")
-        except Exception:
-            success = False
-            error_text = traceback.format_exc()
-            print(error_text)
+                    self._execute(listener)
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
         finally:
-            if listener is not None:
-                listener.stop()
-            pyautogui.PAUSE = original_pause
-            self.finished.emit(success, error_text, cursor_position)
+            if self.recorder is not None:
+                self.result = self.recorder.payload
+                self.recorder = None
 
+    def _execute(self, listener):
+        if not self.options.hardware:
+            keys, pointer, screen = keyboard.Controller(), mouse.Controller(), virtual_screen()
+        for i in range(self.options.count):
+            if self.stop.is_set():
+                break
+            if not listener.is_alive():
+                raise RuntimeError("停止键不可用。")
+            if i:
+                self.phase.emit(self.mode, i + 1)
+            if self.options.hardware:
+                if self._layout != (virtual_screen(), primary_screen()):
+                    raise ValueError("桌面布局已改变，请重新确认坐标。")
+                self.board.play(self._events, self.stop, listener.is_alive)
+            else:
+                replay(self.script, self.options.speed, self.stop, screen, keys, pointer)
