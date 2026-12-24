@@ -6,7 +6,7 @@ import os
 import time
 from dataclasses import dataclass
 from datetime import date
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 
 from .config_store import Playback, local_path, write_json
@@ -100,6 +100,13 @@ class Script:
 
     def payload(self):
         return {"meta": {"version": 2, "screen": self.screen}, "records": self.records}
+
+    def unchanged(self):
+        path = local_path(self.path)
+        if path.stat().st_size > MAX_BYTES:
+            return False
+        with path.open("rb") as stream:
+            return file_digest(stream, "sha256").hexdigest() == self.digest
 
 
 def describe(event):

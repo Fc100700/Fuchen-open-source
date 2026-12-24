@@ -54,7 +54,21 @@ DARK = dict(
     active="#304d7d",
     disabled="#7f91b1",
 )
-colors = LIGHT.copy()
+
+
+def _theme_colors(dark):
+    # 窗口内提示使用另一套主题的前景和底色，与当前页面形成对比。
+    base, notice = (DARK, LIGHT) if dark else (LIGHT, DARK)
+    return dict(
+        base,
+        notice_bg=notice["card"],
+        notice_ink=notice["ink"],
+        notice_accent=notice["accent"],
+        notice_hover=notice["tint"],
+    )
+
+
+colors = _theme_colors(False)
 
 
 SPIN_STYLE = """
@@ -106,7 +120,7 @@ QDoubleSpinBox::up-button:pressed, QDoubleSpinBox::down-button:pressed { backgro
 
 
 def stylesheet(dark):
-    colors.update(DARK if dark else LIGHT)
+    colors.update(_theme_colors(dark))
     spin_style = SPIN_STYLE + (Template(DARK_SPIN_STYLE).substitute(colors) if dark else "")
     return Template("""
 QWidget { font-family: "Microsoft YaHei UI"; font-size: 16px; color: $ink; }
@@ -177,6 +191,14 @@ $spin_style
 QComboBox { padding-right: 30px; }
 QComboBox::drop-down { width: 26px; border: none; }
 QComboBox::down-arrow { image: none; width: 0; }
+QDateTimeEdit::drop-down { width: 34px; border: none; background: transparent; }
+QDateTimeEdit::down-arrow { image: url(:/icons/arrow-down.svg); width: 13px; height: 10px; }
+QCalendarWidget QWidget { background: $card; color: $ink; }
+QCalendarWidget QToolButton { padding: 6px; color: $ink; background: $soft; }
+QCalendarWidget QAbstractItemView { selection-background-color: $primary; selection-color: white; }
+QCheckBox:disabled { color: $disabled; }
+QCheckBox { spacing: 7px; }
+QCheckBox::indicator { width: 16px; height: 16px; }
 QComboBox QAbstractItemView, QMenu {
     border: 1px solid $line; padding: 5px; background: $card; outline: 0;
     selection-color: $accent; selection-background-color: $tint;
@@ -200,7 +222,11 @@ QTextBrowser#information {
 }
 QProgressBar { border: none; background: $soft; border-radius: 6px; }
 QProgressBar::chunk { background: $accent; border-radius: 6px; }
-QFrame#notice { background: $card; border-radius: 12px; border: 1px solid $accent; }
+QFrame#taskBar { background: $card; border-radius: 12px; border: 1px solid $accent; }
+QFrame#notice { background: $notice_bg; border-radius: 12px; border: none; }
+QFrame#notice QLabel { color: $notice_ink; }
+QFrame#notice QPushButton#link { color: $notice_accent; padding: 0 7px; font-weight: bold; }
+QFrame#notice QPushButton:hover { background: $notice_hover; }
 """).substitute(colors, spin_style=spin_style)
 
 
@@ -251,13 +277,13 @@ def glyph(name, size=20, tint="accent"):
     return w
 
 
-def button(text="", symbol="", role="", height=42, handler=None, size=20, tip=""):
+def button(text="", symbol="", role="", height=42, handler=None, size=20, tip="", *, tint=""):
     w = QPushButton(text)
     w.setCursor(Qt.PointingHandCursor)
     w.setObjectName(role)
     w.setFixedHeight(height)
     if symbol:
-        w.setProperty("symbol", (symbol, "", size))
+        w.setProperty("symbol", (symbol, tint, size))
         w.setIconSize(QSize(size, size))
         decorate(w)
         if not text:
@@ -277,6 +303,8 @@ def decorate(w):
     name, tint, size = symbol
     if isinstance(w, QLabel):
         w.setPixmap(pixmap(name, colors[tint], size))
+    elif tint:
+        w.setIcon(icon(name, colors[tint], size))
     else:
         role = w.objectName()
         color = (

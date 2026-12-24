@@ -8,9 +8,9 @@ from PyQt5.QtSvg import QSvgRenderer
 from ..config_store import ASSETS
 
 PATHS = {
+    "sync": "M3 10V6q0-2 2-2h13l-3-3m3 3-3 3 M21 14v4q0 2-2 2H6l3 3m-3-3 3-3 M7 10h10v4H7z",
     "grid": "M5 3h4q1.5 0 1.5 1.5v4Q10.5 10 9 10H5q-1.5 0-1.5-1.5v-4Q3.5 3 5 3z M15 3h4q1.5 0 1.5 1.5v4Q20.5 10 19 10h-4q-1.5 0-1.5-1.5v-4Q13.5 3 15 3z M5 14h4q1.5 0 1.5 1.5v4Q10.5 21 9 21H5q-1.5 0-1.5-1.5v-4Q3.5 14 5 14z M15 14h4q1.5 0 1.5 1.5v4Q20.5 21 19 21h-4q-1.5 0-1.5-1.5v-4Q13.5 14 15 14z",
     "library": "M5 6h8l4 4v9q0 2-2 2H5q-2 0-2-2V8q0-2 2-2z M7 6V5q0-2 2-2h8l4 4v9q0 2-2 2h-2 M7 12h6m-6 4h4",
-    "send": "M2.5 10.5L21 3l-6.5 18-4.2-7.6L2.5 10.5zM10.3 13.4L21 3",
     "device": "M7 5h10q2 0 2 2v10q0 2-2 2H7q-2 0-2-2V7q0-2 2-2zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
     "tools": "M4 7h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V9q0-2 2-2z M7 7V5q0-2 2-2h6q2 0 2 2v2 M2 12h20M10 12v2h4v-2",
     "folder": "M4 5h5l3 3h8q2 0 2 2v8q0 2-2 2H4q-2 0-2-2V7q0-2 2-2z",

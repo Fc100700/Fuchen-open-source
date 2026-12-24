@@ -2,6 +2,7 @@
 
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
@@ -378,6 +379,36 @@ class DeviceWindowTests(unittest.TestCase):
             pointer.assert_not_called()
         self.assertEqual(fake.commands.count("START"), 2)
         self.assertEqual(fake.commands[-1], "STOP")
+
+    def test_scheduled_hardware_rechecks_connection_and_never_falls_back(self):
+        port = self.connect()
+        path = save_unique(self.store.folder, script(key(65), key(65, "up")).payload())
+        self.win.library.approve(Script.read(path))
+        self.win.select_script(path)
+        self.win.scripts.output.setCurrentIndex(1)
+        due = int(time.time()) + 600
+        self.win.play(path, at=due)
+        self.win.scripts.output.setCurrentIndex(0)
+        with (
+            patch("fuchen_app.main_window.time") as clock,
+            patch("fuchen_app.script_workers.time") as worker_clock,
+            patch("fuchen_app.script_workers.keyboard.Listener"),
+            patch("fuchen_app.script_workers.keyboard.Controller") as keys,
+            patch("fuchen_app.script_workers.mouse.Controller") as pointer,
+        ):
+            clock.time.return_value = worker_clock.time.return_value = due
+            self.win._schedule_tick()
+            self.wait(lambda: self.rt.job is None)
+            self.assertEqual(port.commands.count("START"), 1)
+            self.win.scripts.output.setCurrentIndex(1)
+            self.win.play(path, at=due + 600)
+            self.rt.board.close()
+            clock.time.return_value = worker_clock.time.return_value = due + 600
+            self.win._schedule_tick()
+            self.assertIsNone(self.rt.job)
+            self.assertIn("未连接", self.win.toast.text.full)
+            keys.assert_not_called()
+            pointer.assert_not_called()
 
     def test_switch_and_hold_repeat(self):
         fake = self.connect()

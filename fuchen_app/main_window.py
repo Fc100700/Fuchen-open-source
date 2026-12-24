@@ -2,10 +2,13 @@
 
 import ctypes
 import os
+import time
 import winsound
 from ctypes.wintypes import MSG
+from dataclasses import dataclass
+from datetime import datetime
 
-from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtWidgets import (
     QApplication,
     QDialog,
@@ -23,7 +26,7 @@ from PyQt5.QtWidgets import (
 from . import VERSION
 from .config_store import Playback, Store, local_path, write_json
 from .runtime import Runtime, State
-from .script_workers import Task, event_key
+from .script_workers import MAX_SCHEDULE_LATENESS, Task, event_key
 from .scripts import Library, Script, save_unique
 from .views.click_speed import ClickSpeedTest
 from .views.devices import DevicePage
@@ -31,6 +34,7 @@ from .views.icons import icon
 from .views.library import LibraryPage, StepsDialog
 from .views.settings import SettingsPage
 from .views.shell import PAGES, Notice, Sidebar, TaskBar, TitleBar
+from .views.sync_page import SyncPage
 from .views.tools import ToolsPage
 from .views.widgets import (
     button,
@@ -42,6 +46,13 @@ from .views.widgets import (
     stylesheet,
 )
 from .views.workbench import Workbench
+
+
+@dataclass(frozen=True)
+class Appointment:
+    script: Script
+    options: Playback
+    at: int
 
 
 class MainWindow(QWidget):
@@ -56,6 +67,9 @@ class MainWindow(QWidget):
         self.store = store or Store()
         self.library = Library(self.store)
         self.runtime = runtime or Runtime(self.store.prefs)
+        self.scheduled = None
+        self.schedule_timer = QTimer(self, singleShot=True, timerType=Qt.PreciseTimer)
+        self.schedule_timer.timeout.connect(self._schedule_tick)
         self.pending = None
         self.pending_error = ""
         self.quitting = self.close_requested = False
@@ -73,6 +87,15 @@ class MainWindow(QWidget):
         self.heading.setFixedHeight(83)
         title.addWidget(self.heading)
         title.addStretch()
+        self.schedule_status = button(
+            " 取消定时", "timer", "link", 37, self.cancel_schedule, 20, "取消定时回放"
+        )
+        self.schedule_status.hide()
+        title.addWidget(self.schedule_status)
+        self.sync_status = button(
+            " 同步器已启用", "sync", "link", 37, lambda: self.show_page(self.pages.indexOf(self.syncer))
+        )
+        title.addWidget(self.sync_status)
         self.device_status = button(
             " ESP32 未连接", "device", "quiet", 37, lambda: self.show_page(2), 21, "打开设备管理"
         )
@@ -88,9 +111,12 @@ class MainWindow(QWidget):
         self.home = Workbench(self)
         self.scripts = LibraryPage(self)
         self.devices = DevicePage(self)
+        self.syncer = SyncPage(self)
         self.tools = ToolsPage(self)
         self.settings = SettingsPage(self)
-        self.all_pages = (self.home, self.scripts, self.devices, self.tools, self.settings)
+        self.all_pages = (
+            self.home, self.scripts, self.devices, self.syncer, self.tools, self.settings
+        )
         for page in self.all_pages:
             self.pages.addWidget(page)
         self.runtime.changed.connect(self.sync)
@@ -113,6 +139,9 @@ class MainWindow(QWidget):
 
     def sync(self):
         rt = self.runtime
+        self.sync_status.setVisible(rt.synchronizer is not None)
+        if rt.synchronizer:
+            self.sync_status.setText(" 同步已暂停" if rt.synchronizer.paused.is_set() else " 同步器已启用")
         if rt.state == State.DEVICE:
             text = "正在" + (self.devices.action or "操作设备")
         elif rt.board.name:
@@ -251,8 +280,11 @@ class MainWindow(QWidget):
             return
         self.start(Task("录制", options=Playback(delay=self.store.prefs.countdown)))
 
-    def play(self, path):
+    def play(self, path, *, at=None):
         if not path or self.runtime.state != State.IDLE:
+            return
+        if at is not None and (self.scheduled or self.pending):
+            self.notice("请先取消已有定时或处理未保存的录制。")
             return
         try:
             script = Script.read(path)
@@ -270,15 +302,83 @@ class MainWindow(QWidget):
                         event_key(event["details"])
             if self.library.needs_review(script):
                 self.restore()
-                if StepsDialog(self, script, "确认并回放").exec_() != QDialog.Accepted:
+                caption = "确认并预约" if at is not None else "确认并回放"
+                if StepsDialog(self, script, caption).exec_() != QDialog.Accepted:
                     return
                 self.library.approve(script)
+            if at is not None:
+                if at <= time.time():
+                    self.notice("预约时间已过，请重新设置。")
+                    return
+                self.scheduled = Appointment(script, options, at)
+                stamp = datetime.fromtimestamp(at).strftime("%m-%d %H:%M:%S")
+                self.schedule_status.setText(f" {stamp}  ·  取消定时")
+                output = "ESP32 硬件" if options.hardware else "软件模拟"
+                self.schedule_status.setToolTip(
+                    f"{script.path.name}  ·  {stamp}\n"
+                    f"{output}  ·  {options.count} 次  ·  {options.speed}×  ·  {options.stop} 停止\n"
+                    "点击取消定时"
+                )
+                self.schedule_status.show()
+                self.scripts.sync()
+                self.persist()
+                self.notice(f"已预约 {script.path.name}，将在 {stamp} 开始回放。")
+                self._schedule_tick()
+                return
             self.library.touch(path)
             self.persist()
             self.start(Task("回放", options=options, script=script, board=self.runtime.board))
         except (ValueError, OSError) as exc:
             self.notice(f"无法回放。{exc}")
             self.refresh()
+
+    def _clear_schedule(self):
+        self.schedule_timer.stop()
+        self.scheduled = None
+        self.schedule_status.hide()
+        self.scripts.sync()
+
+    def cancel_schedule(self):
+        if self.scheduled:
+            self._clear_schedule()
+            self.notice("已取消定时回放。")
+
+    def _schedule_tick(self):
+        plan = self.scheduled
+        if not plan:
+            return
+        now = time.time()
+        waiting = plan.at - plan.options.delay - now
+        if waiting > 0:
+            # 定期按本机时钟重新计算，避免长定时溢出或休眠后误触发。
+            self.schedule_timer.start(min(1000, int(waiting * 1000) + 1))
+            return
+        self._clear_schedule()
+        try:
+            if now - plan.at > MAX_SCHEDULE_LATENESS:
+                raise ValueError("已错过预约时间。")
+            if (
+                self.runtime.state != State.IDLE
+                or self.pending
+                or QApplication.activeModalWidget()
+                or QApplication.activePopupWidget()
+            ):
+                raise ValueError("准备回放时有其他任务或对话框。")
+            if plan.script.path.parent != self.store.folder or self.library.needs_review(plan.script):
+                raise ValueError("脚本目录或确认记录已改变。")
+            if plan.options.hardware and not self.runtime.board.modern:
+                raise ValueError("Fuchen HID 3 未连接。")
+            self.start(
+                Task(
+                    "回放",
+                    options=plan.options,
+                    script=plan.script,
+                    board=self.runtime.board,
+                    scheduled_at=plan.at,
+                )
+            )
+        except (ValueError, OSError) as exc:
+            self.notice(f"已跳过定时回放。{exc}")
 
     def start(self, job):
         if self.runtime.state != State.IDLE:
@@ -305,6 +405,9 @@ class MainWindow(QWidget):
     def _finished(self, job):
         self.hud.finish()
         self.restore()
+        if job.started_work and getattr(job, "scheduled_at", None) is not None:
+            self.library.touch(job.script.path)
+            self.persist()
         if job.started_work:
             self._beep()
         if job.mode == "录制" and job.result and job.result["records"]:
@@ -445,6 +548,7 @@ class MainWindow(QWidget):
             self._pending_notice()
             return
         self.click_test.close()
+        self.runtime.stop_sync()
         self.runtime.disable()
         if not self.quitting and self.store.prefs.tray and QSystemTrayIcon.isSystemTrayAvailable():
             event.ignore()
@@ -452,6 +556,7 @@ class MainWindow(QWidget):
             return
         if self.tray:
             self.tray.hide()
+        self._clear_schedule()
         self.runtime.shutdown()
         self.hud.close()
         event.accept()

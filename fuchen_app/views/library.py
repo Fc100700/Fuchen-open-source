@@ -1,8 +1,9 @@
 from dataclasses import asdict
 from math import ceil
 
-from PyQt5.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PyQt5.QtCore import QAbstractTableModel, QDateTime, QModelIndex, Qt
 from PyQt5.QtWidgets import (
+    QDateTimeEdit,
     QDialog,
     QGridLayout,
     QHeaderView,
@@ -94,6 +95,67 @@ class StepsDialog(QDialog):
             ok.setAutoDefault(False)
             foot.addWidget(ok)
         box.addLayout(foot)
+
+
+class ScheduleDialog(QDialog):
+    """只预约一次，日期和时间使用本机时区。"""
+
+    def __init__(self, parent, path, options):
+        super().__init__(parent)
+        self.setWindowTitle("定时执行")
+        self.setMinimumWidth(470)
+        box = column(self, 22, 14)
+        box.addWidget(Elided(path.name, "section"))
+        output = "ESP32 硬件" if options.hardware else "软件模拟"
+        box.addWidget(label(
+            f"{output}   ·   {options.count} 次   ·   {options.speed}×   ·   {options.stop} 停止",
+            "muted",
+        ))
+        box.addWidget(line())
+        box.addWidget(label("开始回放时间（本机时间，仅一次）", "bold"))
+        self.when = QDateTimeEdit()
+        self.when.setDisplayFormat("yyyy-MM-dd    HH:mm:ss")
+        self.when.setCalendarPopup(True)
+        self.when.setMinimumDate(QDateTime.currentDateTime().date())
+        self.when.setFixedHeight(44)
+        box.addWidget(self.when)
+        shortcuts = row(gap=10)
+        for minutes, text in ((1, "1 分钟后"), (10, "10 分钟后"), (60, "1 小时后")):
+            shortcuts.addWidget(button(text, height=36, handler=lambda _, m=minutes: self.after(m)))
+        box.addLayout(shortcuts)
+        note = label(
+            f"请保持 Fuchen 运行并提前切到目标窗口。启动延时用于提前 {options.delay} 秒倒计时，"
+            "到点开始回放。任务冲突或错过时间将跳过。", "caption",
+        )
+        note.setWordWrap(True)
+        box.addWidget(note)
+        self.error = label("", "blue")
+        box.addWidget(self.error)
+        footer = row(gap=10)
+        footer.addStretch()
+        footer.addWidget(button("取消", handler=self.reject))
+        self.confirm = button(" 确认定时", "timer", "primary", handler=self.accept)
+        footer.addWidget(self.confirm)
+        box.addLayout(footer)
+        self.when.dateTimeChanged.connect(self.validate)
+        self.after(1)
+
+    def after(self, minutes):
+        self.when.setDateTime(QDateTime.currentDateTime().addSecs(minutes * 60))
+
+    def timestamp(self):
+        return self.when.dateTime().toSecsSinceEpoch()
+
+    def validate(self):
+        valid = self.timestamp() > QDateTime.currentSecsSinceEpoch()
+        self.confirm.setEnabled(valid)
+        self.error.setVisible(not valid)
+        self.error.setText("" if valid else "请选择未来的日期和时间。")
+        return valid
+
+    def accept(self):
+        if self.validate():
+            super().accept()
 
 
 class LibraryPage(QWidget):
@@ -223,12 +285,25 @@ class LibraryPage(QWidget):
             " 开始回放", "play", "primary", 50, lambda: window.play(self.current), 23
         )
         self.play.setProperty("large", True)
-        form.addWidget(self.play)
+        launch = row(gap=10)
+        self.schedule = button(" 定时执行", "timer", height=50, handler=self.schedule_playback)
+        launch.addWidget(self.schedule, 2)
+        launch.addWidget(self.play, 3)
+        form.addLayout(launch)
         self.output.currentIndexChanged.connect(self._store_options)
         self.times.valueChanged.connect(self._store_options)
         self.delay.valueChanged.connect(self._store_options)
         self.speed.currentIndexChanged.connect(self._store_options)
         self.stop.currentIndexChanged.connect(self._store_options)
+
+    def schedule_playback(self):
+        path = self.current
+        if not path or self.window.scheduled:
+            return
+        dialog = ScheduleDialog(self, path, self.library.options(path))
+        if dialog.exec_() == QDialog.Accepted:
+            self.window.play(path, at=dialog.timestamp())
+        dialog.deleteLater()
 
     def _sort(self):
         self.alphabetical = not self.alphabetical
@@ -285,7 +360,7 @@ class LibraryPage(QWidget):
         self.stop.setCurrentText(opts.stop)
         self.output.setCurrentIndex(int(opts.hardware))
         self.loading = False
-        self._hint()
+        self.sync()
 
     def _hint(self):
         hw = self.output.currentIndex() == 1
@@ -321,3 +396,9 @@ class LibraryPage(QWidget):
             field.setEnabled(enabled)
         self._hint()
         self.play.setEnabled(enabled)
+        plan = self.window.scheduled
+        self.schedule.setEnabled(enabled and not plan)
+        self.schedule.setText(" 已预约" if plan and plan.script.path == self.current else " 定时执行")
+        self.schedule.setToolTip(
+            f"当前预约为 {plan.script.path.name}，可在窗口顶部取消。" if plan else "按本机时间预约一次回放"
+        )

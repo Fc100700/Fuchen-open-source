@@ -1,4 +1,4 @@
-# Fuchen 2.0Beta 第三方组件与来源
+# Fuchen V2.0 第三方组件与来源
 
 桌面端自有代码采用 [GPL-3.0-only](LICENSE)。原始版权及第三方许可由各权利人保留。以下记录对应此版本的源代码及随附文件。
 
@@ -23,9 +23,9 @@
 
 [assets/firmware](assets/firmware/) 包含 ESP32-S3 的引导程序、分区表、OTA 初始数据和 Fuchen HID 3 程序。四段镜像的 SHA-256 记录在 [SHA256SUMS.txt](assets/firmware/SHA256SUMS.txt)。桌面端 GPL 许可不替代这些独立固件组件的许可。
 
-- [Fuchen HID 3 自有源码、构建脚本与串口协议](https://github.com/Fc100700/Fuchen-ESP32/tree/Fuchen-V2.0Beta) © 2026 Fc100700，采用 [Apache-2.0](licenses/Apache-2.0.txt)。[NOTICE](https://github.com/Fc100700/Fuchen-ESP32/blob/Fuchen-V2.0Beta/NOTICE) 随源码提供。
+- [Fuchen HID 3 自有源码、构建脚本与串口协议](https://github.com/Fc100700/Fuchen-ESP32/tree/Fuchen-V2.0) © 2026 Fc100700，采用 [Apache-2.0](licenses/Apache-2.0.txt)。[NOTICE](https://github.com/Fc100700/Fuchen-ESP32/blob/Fuchen-V2.0/NOTICE) 随源码提供。
 - [Arduino-ESP32 3.3.7 对应源码](https://github.com/espressif/arduino-esp32/archive/refs/tags/3.3.7.zip) 由 Espressif Systems 和贡献者提供。核心库见 [LGPL 2.1](licenses/LGPL-2.1.txt)，USB HID 等部分文件有独立的 Apache-2.0 声明。分区表根据该版本的 `tools/partitions/default.csv` 生成，OTA 初始数据来自 `tools/partitions/boot_app0.bin`。
 - [ESP-IDF 87912cd291](https://github.com/espressif/esp-idf/tree/87912cd291) 及 [Arduino 预编译库](https://github.com/espressif/esp32-arduino-lib-builder/releases/download/idf-release_v5.5/esp32-arduino-libs-idf-release_v5.5-87912cd2-v3.zip) 包括引导程序和运行时组件。ESP-IDF 主要使用 Apache-2.0，部分组件另有许可。包括 [Espressif Coexist 二进制库](https://github.com/espressif/esp-coex-lib/tree/ee5cd79583c02f23e43e62931ffb55f5a4992d0f)，Copyright © 2015–2023 Espressif Systems，Apache-2.0。
 - [TinyUSB](https://github.com/hathach/tinyusb) 由 Ha Thach 和贡献者提供，采用 [MIT 许可](licenses/TinyUSB-MIT.txt)。
 
-需要修改或重新链接 Arduino 核心库时，请取用上列版本的核心库源码、配套库和固件仓库的 [build.py](https://github.com/Fc100700/Fuchen-ESP32/blob/Fuchen-V2.0Beta/build.py)。按固件仓库说明替换对应源码并选择新的输出目录，脚本将重新编译核心库、链接固件并生成镜像。
+需要修改或重新链接 Arduino 核心库时，请取用上列版本的核心库源码、配套库和固件仓库的 [build.py](https://github.com/Fc100700/Fuchen-ESP32/blob/Fuchen-V2.0/build.py)。按固件仓库说明替换对应源码并选择新的输出目录，脚本将重新编译核心库、链接固件并生成镜像。

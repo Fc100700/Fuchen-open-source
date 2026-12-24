@@ -21,6 +21,7 @@ class State(Enum):
     TASK = "任务中"
     DEVICE = "设备操作中"
     PICKING = "实时查看中"
+    SYNC = "同步器已启用"
 
 
 class Hotkeys(QAbstractNativeEventFilter):
@@ -37,7 +38,7 @@ class Hotkeys(QAbstractNativeEventFilter):
         if not key:
             return
         self.seq = self.seq % 0xB000 + 1
-        vk = 0x70 + int(key[1:]) - 1
+        vk = 0x1B if key == "Esc" else 0x70 + int(key[1:]) - 1
         if not ctypes.windll.user32.RegisterHotKey(None, self.seq, 0x4000, vk):
             raise ValueError(f"{key} 已被系统或其他程序占用，请更换快捷键。")
         self.bindings[self.seq] = action
@@ -73,6 +74,7 @@ class Runtime(QObject):
         self.prefs = prefs
         self.board = Board()
         self.repeater = None
+        self.synchronizer = None
         self.state = State.IDLE
         self.job = None
         self.keys = keys_factory(self._key)
@@ -91,7 +93,11 @@ class Runtime(QObject):
                 self.failed.emit(str(exc))
 
     def _key(self, mode):
-        if mode == "连点":
+        if mode == "暂停同步":
+            self.pause_sync()
+        elif mode == "停止同步":
+            self.stop_sync()
+        elif mode == "连点":
             if self.state == State.ARMED:
                 self.state = State.CLICKING
                 if self.repeater:
@@ -178,6 +184,52 @@ class Runtime(QObject):
             self.bind_idle()
             self.changed.emit()
 
+    def begin_sync(self, worker, key):
+        if self.state != State.IDLE:
+            return False
+        self.keys.clear()
+        try:
+            self.keys.bind("暂停同步", key)
+            self.keys.bind("停止同步", "Esc")
+        except ValueError as exc:
+            self.bind_idle()
+            self.failed.emit(str(exc))
+            return False
+        self.state = State.SYNC
+        self.synchronizer = worker
+        worker.finished.connect(self._sync_done)
+        self.changed.emit()
+        worker.start()
+        return True
+
+    def pause_sync(self):
+        worker = self.synchronizer
+        if worker and not worker.stop.is_set():
+            if worker.paused.is_set():
+                worker.paused.clear()
+            else:
+                worker.paused.set()
+            self.changed.emit()
+
+    def stop_sync(self):
+        if self.synchronizer:
+            self.synchronizer.stop.set()
+            self.keys.clear()
+            self.changed.emit()
+
+    def _sync_done(self):
+        worker = self.sender()
+        if worker is None:
+            return
+        if worker is self.synchronizer:
+            self.synchronizer = None
+            self.state = State.IDLE
+            self.bind_idle()
+            self.changed.emit()
+            if worker.error:
+                self.failed.emit(worker.error)
+        worker.deleteLater()
+
     def begin_device(self):
         if self.state != State.IDLE:
             return False
@@ -230,6 +282,10 @@ class Runtime(QObject):
         self.timer.stop()
         self.pointer = None
         self.keys.close()
+        if self.synchronizer is not None:
+            worker, self.synchronizer = self.synchronizer, None
+            worker.stop.set()
+            worker.wait()
         if self.repeater is not None:
             worker, self.repeater = self.repeater, None
             worker.stop.set()

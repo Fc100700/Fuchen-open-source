@@ -3,6 +3,7 @@
 import threading
 import time
 from contextlib import ExitStack
+from math import ceil
 
 import win32api
 from pynput import keyboard, mouse
@@ -11,6 +12,8 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from .config_store import Playback
 from .device import POINTER, compile_events
 from .scripts import BUTTONS, position
+
+MAX_SCHEDULE_LATENESS = 5  # 睡眠唤醒或系统时钟前跳时，不补跑过期任务。
 
 
 def virtual_screen():
@@ -186,7 +189,7 @@ class Task(QThread):
 
     phase = pyqtSignal(str, int)
 
-    def __init__(self, mode, *, options=None, script=None, board=None):
+    def __init__(self, mode, *, options=None, script=None, board=None, scheduled_at=None):
         super().__init__()
         if mode not in ("录制", "回放"):
             raise ValueError("未知任务。")
@@ -194,6 +197,7 @@ class Task(QThread):
         self.options = options or Playback()
         self.script = script
         self.board = board
+        self.scheduled_at = scheduled_at
         self.stop = threading.Event()
         self.error = ""
         self.started_work = False
@@ -214,6 +218,29 @@ class Task(QThread):
         if not injected and self.recorder is not None and not self.stop.is_set():
             self.recorder.key(key, False)
 
+    def _countdown(self):
+        if self.scheduled_at is None:
+            for remain in range(self.options.delay, 0, -1):
+                self.phase.emit("倒计时", remain)
+                if self.stop.wait(1):
+                    return
+            return
+        # 预约时间即回放开始时间，准备设备、解析脚本不再叠加固定启动延时。
+        while not self.stop.is_set():
+            remaining = self.scheduled_at - time.time()
+            if remaining <= 0:
+                break
+            if remaining > self.options.delay + 1:
+                raise ValueError("系统时间已改变，请重新预约。")
+            self.phase.emit("倒计时", ceil(remaining))
+            self.stop.wait(min(remaining, 1))
+        if self.stop.is_set():
+            return
+        if not self.script.unchanged():
+            raise ValueError("预约后脚本内容已改变，请重新确认。")
+        if time.time() - self.scheduled_at > MAX_SCHEDULE_LATENESS:
+            raise ValueError("已错过预约时间，没有补执行。")
+
     def run(self):
         try:
             with ExitStack() as resources:
@@ -230,10 +257,7 @@ class Task(QThread):
                         self.script, self.options, screen, area, self.stop
                     )
                     self._layout = screen, primary_screen()
-                for remain in range(self.options.delay, 0, -1):
-                    self.phase.emit("倒计时", remain)
-                    if self.stop.wait(1):
-                        return
+                self._countdown()
                 if self.stop.is_set():
                     return
                 if not listener.is_alive():
